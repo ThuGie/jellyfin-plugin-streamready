@@ -386,8 +386,21 @@ public class FfmpegRunner
         _logger.LogInformation("StreamReady ffmpeg: {Bin} {Args}", ffmpeg, plan.Args);
 
         ReportProgress(progress, 0.5, null, null);
-        var (exit, _, stderr) = await RunEncodeAsync(ffmpeg, plan.Args, durationSeconds, progress, cancellationToken)
-            .ConfigureAwait(false);
+        var canFallBack = action == EncodeAction.Full && plan.HardwareLabel is not ("Software (CPU)" or "copy");
+        int exit;
+        string stderr;
+        bool timedOut = false;
+        try
+        {
+            (exit, _, stderr) = await RunEncodeAsync(ffmpeg, plan.Args, durationSeconds, progress, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException ex) when (canFallBack && !cancellationToken.IsCancellationRequested)
+        {
+            timedOut = true;
+            exit = -1;
+            stderr = ex.Message;
+        }
 
         if (exit == 0)
         {
@@ -395,15 +408,12 @@ public class FfmpegRunner
             return;
         }
 
-        // QSV + soft filters often fails with auto_scale / ENOSYS on Synology sc-ffmpeg7.
-        // Retry once with software decode+encode (libx264/libx265).
-        if (action == EncodeAction.Full
-            && plan.HardwareLabel is not ("Software (CPU)" or "copy")
-            && LooksLikeHwFilterFailure(stderr))
+        if (canFallBack && (timedOut || LooksLikeHwFilterFailure(stderr)))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _logger.LogWarning(
-                "StreamReady hardware encode failed (exit {Exit}); retrying with software encode. Tail: {Tail}",
-                exit,
+                "StreamReady hardware encode {Outcome}; retrying once with software encode. Tail: {Tail}",
+                timedOut ? "stalled" : $"exited with code {exit}",
                 Truncate(stderr, 500));
             plan = BuildEncodePlan(inputPath, outputPath, action, config, videoRange, forceSoftware: true, source, videoBudget);
             onPlan?.Invoke(plan);
@@ -446,26 +456,71 @@ public class FfmpegRunner
         var stallLimit = TimeSpan.FromMinutes(10);
         stall.CancelAfter(stallLimit);
         var tracker = new ProgressTracker(durationSeconds);
+        var activity = new EncodeActivity();
+        string? lastDiagnostic = null;
         void HandleLine(string line)
         {
+            if (activity.Advanced(line) && !stall.IsCancellationRequested)
+            {
+                stall.CancelAfter(stallLimit);
+            }
+
             if (tracker.TryHandle(line, out var update))
             {
-                if (!stall.IsCancellationRequested)
-                {
-                    stall.CancelAfter(stallLimit);
-                }
-
                 progress.Report(update);
             }
         }
 
         try
         {
-            return await RunProcessAsync(ffmpeg, args, null, HandleLine, stall.Token).ConfigureAwait(false);
+            return await RunProcessAsync(ffmpeg, args, line =>
+            {
+                if (!string.IsNullOrWhiteSpace(line))
+                {
+                    lastDiagnostic = Truncate(line, 1000);
+                }
+            }, HandleLine, stall.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new TimeoutException("FFmpeg reported no progress for ten minutes.");
+            throw new TimeoutException("FFmpeg output did not advance for ten minutes."
+                + (lastDiagnostic is null ? "" : $" Last FFmpeg message: {lastDiagnostic}"));
+        }
+    }
+
+    internal sealed class EncodeActivity
+    {
+        private long _frame;
+        private long _size;
+        private long _time;
+
+        public bool Advanced(string line)
+        {
+            var separator = line.IndexOf('=');
+            if (separator < 0 || !long.TryParse(line.AsSpan(separator + 1), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out var value))
+            {
+                return false;
+            }
+
+            return line[..separator] switch
+            {
+                "frame" => Increase(ref _frame, value),
+                "total_size" => Increase(ref _size, value),
+                "out_time_us" or "out_time_ms" => Increase(ref _time, value),
+                _ => false
+            };
+        }
+
+        private static bool Increase(ref long previous, long value)
+        {
+            if (value <= previous)
+            {
+                return false;
+            }
+
+            previous = value;
+            return true;
         }
     }
 

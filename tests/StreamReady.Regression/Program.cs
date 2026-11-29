@@ -80,6 +80,13 @@ using (var ogmProbe = System.Text.Json.JsonDocument.Parse("""{"tags":{"LANGUAGE"
 Check(EncodePlanner.DestinationSubtitleCodec("mkv", "text") == "subrip",
     "Matroska reports copied OGM text subtitles as SubRip");
 
+var activity = new FfmpegRunner.EncodeActivity();
+Check(activity.Advanced("frame=12") && !activity.Advanced("frame=12") && !activity.Advanced("frame=11"),
+    "Identical and backwards counters cannot keep a stalled encoder alive");
+Check(activity.Advanced("total_size=4096") && activity.Advanced("out_time_us=500000")
+    && !activity.Advanced("out_time_ms=500000") && !activity.Advanced("out_time_us=N/A"),
+    "New bytes or media time signal progress, including when frame counts are unavailable");
+
 var snapshots = Directory.CreateTempSubdirectory("streamready snapshots ");
 try
 {
